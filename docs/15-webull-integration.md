@@ -1,0 +1,117 @@
+# 15 — WeBull integration plan (data brain now, gated execution later)
+
+> Decision (2026-11): evaluate WeBull as the new primary platform. Do the
+> **read-only data layer now**; **plan** real execution as a future, paper-first,
+> multi-gate path. This doc is the source of truth for that work.
+>
+> **Ethos reminder (unchanged):** bounded-risk research tool, not a money printer.
+> No system — this one included — can promise "consistent, stable daily income."
+> We bound losses, prove expectancy on paper over months, and never promise gains.
+
+## The single most important distinction: MCP ≠ OpenAPI
+
+There are **two separate WeBull surfaces**, and they are NOT interchangeable:
+
+| | **WeBull MCP** | **WeBull OpenAPI** (developer.webull.com) |
+|---|---|---|
+| Who uses it | Claude **in this chat**, interactively | The **autonomous bot** (`cli.py run-cycle`), an HTTP/SDK client |
+| Reach | Only exists inside a Claude chat session | Any Python process with app credentials |
+| Trading | **Read-only** — no order-placement tool exists | **Full** — Preview/Place/Modify/Cancel, incl. single- & multi-leg options |
+| Good for | Ad-hoc scan/research with me, right now | Both data feed AND (eventually, gated) execution |
+
+**Consequence:** the MCP is a fantastic *interactive* research tool for us here, but
+the production data provider and any execution MUST be built against the **OpenAPI**,
+because the scheduled bot cannot call MCP tools. Do not design the bot around the MCP.
+
+## How WeBull maps onto the architecture we already built
+
+Nothing about the safety core changes. WeBull slots in as data + (future) a broker
+adapter, both **behind the existing deterministic gate**:
+
+```
+WeBull OpenAPI (data)  ─▶ DataProvider adapter ─▶ strategies (scan/analyze)
+                                                      │
+                                                      ▼
+                                           core/risk.py  (THE GATE, unchanged)
+                                                      │
+                                              sizing + veto advisor
+                                                      │
+                                                      ▼
+                           broker adapter: sim (now) │ webull (future, gated)
+```
+
+- **Invariant #1 still holds:** the gate is the only path to an order. A WeBull
+  execution adapter is called *by* `core/execution.py` AFTER the gate approves —
+  never by the LLM, never directly.
+- **Invariant #3 still holds:** the advisor stays veto-only/read-only.
+- **Invariant #4 still holds:** paper is the default; live needs the multi-gate
+  ramp in `docs/14` — WeBull does not get a shortcut around it.
+
+## Part A — Data provider (build now, safe)
+
+New file `core/data/providers/webull.py`, a `DataProvider` subclass per
+`core/data/base.py`. Build it exactly like the Finnhub/Tiingo providers:
+stdlib HTTP, **injectable transport** so tests run fully offline with a fake.
+
+Target data classes (map to documented OpenAPI endpoints; normalize to our shapes):
+- `get_bars(symbol, days)` ← market-data bars endpoint → `{date,o,h,l,c,v}`
+- `get_fundamentals(symbol)` ← company profile / financial indicators →
+  `{market_cap, pe, sector, beta, shares_out}` (sector is valuable — unlocks the
+  deferred sector/correlation caps)
+- `get_earnings(symbol)` ← earnings calendar → `{date, time, eps_estimate}`
+- `get_news(...)` → leave `NotSupported` for now (MCP has filings, not sentiment)
+
+Auth note: WeBull OpenAPI uses **app key/secret with request signing**, not a
+simple `?apikey=`. So this provider needs a small WeBull-specific signing wrapper
+around the transport. Keys come from env (`WEBULL_APP_KEY`, `WEBULL_APP_SECRET`,
+region/endpoint) — **never committed** (invariant #5). Until real credentials
+exist, the adapter ships **offline-tested against the normalized shapes**, with the
+exact endpoint URLs/signing marked TODO-verify against developer.webull.com.
+
+Then register it in `core/data/factory.py` and let `DataHub` prefer/aggregate it.
+
+**Definition of done (Part A):** provider conforms to the interface; offline tests
+cover each supported class + graceful `DataUnavailable` on missing key; factory +
+DataHub wired; no secrets committed. No live-API claim until creds verified.
+
+## Part B — Execution (PLAN ONLY; build later, paper-first, multi-gate)
+
+WeBull OpenAPI *does* support options orders, so a `core/brokers/webull.py` adapter
+is feasible — but it is the most safety-critical code in the project and gets the
+full treatment:
+
+1. Implement the broker `base.py` interface (place/cancel/positions/account) against
+   the OpenAPI **Preview → Place → Modify → Cancel** option endpoints, multi-leg for
+   our spreads. Fill-aware lifecycle (invariant #6): `open` only on fill, etc.
+2. **Paper first.** Use WeBull's paper/simulated trading endpoint if available; else
+   the adapter stays behind the `sim` default and is exercised only against preview.
+3. **No live shortcut.** Live routes only through the `docs/14` go-live gate (5
+   independent human gates + size ramp). WeBull inherits that unchanged.
+4. Adversarial review (Workflow) + a regression test per fix, same bar as the rest.
+
+## Open items to confirm BEFORE any WeBull execution (operator actions)
+
+1. **Spread-level options approval.** WeBull Canada launched at options **levels 1–2**;
+   defined-risk spreads usually need **level 3**. Confirm you can be approved for
+   spread-level options on your WeBull Canada account — without it, every strategy
+   we have is un-tradeable there. (Our orders carry `required_approval_level: 3`.)
+2. **OpenAPI availability in Canada.** The OpenAPI's options endpoints exist, but
+   regional coverage differs (e.g. the Malaysia launch was stocks/ETFs only).
+   Confirm WeBull **Canada** exposes the OpenAPI *options* endpoints to retail.
+3. **Account type / tax.** Keep trading in a **non-registered margin** account
+   (prior CRA guidance: active options trading in a TFSA/RRSP risks being taxed as
+   business income). Confirm with a Canadian tax professional before live.
+4. **Paper endpoint.** Verify whether WeBull OpenAPI offers a paper/simulated
+   trading environment; the whole validation plan depends on it.
+
+## Status & next steps
+- [ ] Part A: `webull.py` data provider + offline tests + factory/DataHub wiring.
+- [ ] Operator confirms items 1–4 above.
+- [ ] Part B: `core/brokers/webull.py` (paper), reviewed, gated by `docs/14`.
+- Keep IBKR/sim paths intact until WeBull execution is paper-validated.
+
+> Sources consulted (2026-11): developer.webull.com Trading API docs & changelog
+> (option Preview/Place/Modify/Cancel, position_intent field, Agent Skills single-
+> & multi-leg option placement); webull.ca (cash/margin/TFSA/RRSP + options);
+> Finance Magnates / FOW on WeBull Canada options & zero-commission derivatives.
+> Verify current pricing, regional API coverage, and approval levels directly.
