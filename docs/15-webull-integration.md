@@ -142,3 +142,31 @@ the raw "most active" tape.)
 > & multi-leg option placement); webull.ca (cash/margin/TFSA/RRSP + options);
 > Finance Magnates / FOW on WeBull Canada options & zero-commission derivatives.
 > Verify current pricing, regional API coverage, and approval levels directly.
+
+## Pivot: WeBull Canada has no self-serve OpenAPI → SnapTrade (2026-11-03)
+Operator found WeBull **Canada** developer tools have **no API Management** (the
+OpenAPI app/key flow is US-market). Workaround: **SnapTrade**, a brokerage-
+aggregation API that WeBull Canada makes its developer API available to.
+
+What we know (verify on a test connection before relying on it):
+- **Trading on WeBull CA is supported** "with user permission" (SnapTrade's WeBull
+  CA page). SnapTrade supports option orders and *some* multi-leg strategies where
+  the broker allows.
+- **2-leg spreads verified by one third-party developer** (CASH + MARGIN) via
+  SnapTrade's order-impact preview — secondhand, not official docs.
+- **4-leg iron condors: UNVERIFIED.** If multi-leg >2 isn't supported we must NOT
+  "leg in" two verticals (legging risk = momentarily undefined risk) — the earnings
+  engine would stay disabled on this route until 4-leg is confirmed.
+- **Cost:** SnapTrade **Personal** (own accounts) is free (docs: one personal
+  client ID/consumer key). Trading allowed where the broker enables it.
+- **No paper environment** that we know of — orders hit the REAL account. Paper
+  validation therefore stays in our `sim`/backtest + SnapTrade's **order-impact
+  preview** (check without placing). Live orders only through the docs/14 gates.
+- **Data:** treat SnapTrade as the *execution + account* path; keep market data
+  (bars, chains/IV) on our existing providers / WeBull MCP research.
+- **Security:** SnapTrade holds a broker authorization; start with a READ-ONLY
+  connection, keep SNAPTRADE_CLIENT_ID / CONSUMER_KEY / user secret in `.env` only.
+
+Revised plan: `core/brokers/snaptrade.py` implementing the broker interface —
+account/positions/orders read first (reconcile), then **preview-only** order
+submission, then (behind docs/14) real placement for 2-leg verticals only.
