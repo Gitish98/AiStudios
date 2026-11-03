@@ -170,3 +170,18 @@ What we know (verify on a test connection before relying on it):
 Revised plan: `core/brokers/snaptrade.py` implementing the broker interface —
 account/positions/orders read first (reconcile), then **preview-only** order
 submission, then (behind docs/14) real placement for 2-leg verticals only.
+
+## DECISION (2026-11-03): SnapTrade is the execution route
+WeBull Canada support (virtual assistant) confirmed: **WeBull Canada supports API
+access via SnapTrade; no direct API access is available at this time** ("actively
+working on expanding integration offerings"). Operator retains **full control and
+sole responsibility** for trades placed through SnapTrade.
+
+Direct OpenAPI vs SnapTrade (why this is acceptable for us): direct would be fewer
+hops, native combo orders, gRPC fill streaming and a sandbox — but it is US-only.
+Our strategies are 30–45 DTE defined-risk spreads, one cycle/day, LIMIT orders only,
+so seconds of latency cannot worsen a fill past the limit. The real risks are:
+1. **Multi-leg atomicity** → submit every spread as ONE multi-leg order; never leg.
+2. **Stale account/fill state** → fill-aware lifecycle + reconcile already guard
+   this; add a freshness check (skip the cycle if SnapTrade data is stale).
+3. Limit orders only. Keep the broker adapter swappable for a future direct API.
