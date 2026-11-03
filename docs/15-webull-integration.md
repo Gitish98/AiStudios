@@ -91,10 +91,12 @@ full treatment:
 
 ## Open items to confirm BEFORE any WeBull execution (operator actions)
 
-1. **Spread-level options approval.** WeBull Canada launched at options **levels 1–2**;
-   defined-risk spreads usually need **level 3**. Confirm you can be approved for
-   spread-level options on your WeBull Canada account — without it, every strategy
-   we have is un-tradeable there. (Our orders carry `required_approval_level: 3`.)
+1. **Spread-level options approval.** ✅ **CONFIRMED 2026-11-03** — operator holds
+   **Level 3** on a non-registered **margin** account (covered calls, debit spreads,
+   butterflies, condors, iron condors, CSPs, long puts/calls). Covers breakout
+   (debit verticals) and earnings (iron condors). **Still verify** a plain
+   **"Credit Spreads" / short-vertical** line appears (premium-harvest = put credit
+   spreads); iron-condor approval strongly implies it, but confirm explicitly.
 2. **OpenAPI availability in Canada.** The OpenAPI's options endpoints exist, but
    regional coverage differs (e.g. the Malaysia launch was stocks/ETFs only).
    Confirm WeBull **Canada** exposes the OpenAPI *options* endpoints to retail.
@@ -104,8 +106,18 @@ full treatment:
 4. **Paper endpoint.** Verify whether WeBull OpenAPI offers a paper/simulated
    trading environment; the whole validation plan depends on it.
 
+## Live MCP scan finding (2026-11-03)
+A live `get_stock_snapshot` on the ETF universe returned real-time price/volume/
+52-wk range — but **NO implied volatility**. The premium-harvest engine runs on
+**IV rank**, so the data provider must also wire WeBull's **options-chain** endpoints
+(ATM IV per expiry) to feed the IV-rank bootstrap; price snapshots alone are not
+enough to green-light a credit spread. (`get_most_active` returned penny/meme names
+with no usable options — confirming we keep the liquid-ETF/large-cap universe, not
+the raw "most active" tape.)
+
 ## Status & next steps
-- [ ] Part A: `webull.py` data provider + offline tests + factory/DataHub wiring.
+- [ ] Part A: `webull.py` data provider — **must include options-chain/ATM-IV**, not
+      just bars/snapshots — + offline tests + factory/DataHub wiring.
 - [ ] Operator confirms items 1–4 above.
 - [ ] Part B: `core/brokers/webull.py` (paper), reviewed, gated by `docs/14`.
 - Keep IBKR/sim paths intact until WeBull execution is paper-validated.
