@@ -115,6 +115,21 @@ enough to green-light a credit spread. (`get_most_active` returned penny/meme na
 with no usable options — confirming we keep the liquid-ETF/large-cap universe, not
 the raw "most active" tape.)
 
+## Market Data API findings (operator-supplied docs PDF, 2026-11-03)
+- **Options data IS supported** for WeBull users (US Stocks/ETFs, Options, Overnight,
+  Futures, Crypto, Event Contracts). WeBull can be the single data + execution vendor.
+- **Sandbox environment exists** — 15-min delayed data by default (real-time if the
+  production account subscribes). This is the paper/validation environment.
+- **Real-time options requires the "OPRA Real-Time Non-display" subscription**
+  (stocks/ETFs: Nasdaq Basic L1 / TotalView L2 non-display). App/QT subscriptions are
+  **separate** from OpenAPI; only one device may hold LV1/LV2 at a time.
+  → Do NOT buy until paper-validated; delayed sandbox data suffices for build + paper.
+- **IV/greeks not explicitly listed** ("last sale and quotation"). Fallback: compute
+  ATM IV from option mid-quotes via `core/options_math` (Black-Scholes) and feed the
+  existing IV-rank bootstrap. Check the API Reference for a chain endpoint with IV.
+- Access patterns: HTTP Data API (bars/snapshots) + MQTT streaming. WeBull SDK
+  handles auth/signing — build the adapter on the SDK, not hand-rolled HTTP.
+
 ## Status & next steps
 - [ ] Part A: `webull.py` data provider — **must include options-chain/ATM-IV**, not
       just bars/snapshots — + offline tests + factory/DataHub wiring.
