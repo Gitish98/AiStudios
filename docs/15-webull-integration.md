@@ -91,12 +91,12 @@ full treatment:
 
 ## Open items to confirm BEFORE any WeBull execution (operator actions)
 
-1. **Spread-level options approval.** ✅ **CONFIRMED 2026-11-03** — operator holds
-   **Level 3** on a non-registered **margin** account (covered calls, debit spreads,
-   butterflies, condors, iron condors, CSPs, long puts/calls). Covers breakout
-   (debit verticals) and earnings (iron condors). **Still verify** a plain
-   **"Credit Spreads" / short-vertical** line appears (premium-harvest = put credit
-   spreads); iron-condor approval strongly implies it, but confirm explicitly.
+1. **Spread-level options approval.** ✅ **FULLY CONFIRMED 2026-11-03** — operator
+   holds **Level 3** on a non-registered **margin** account, with **Credit Spreads,
+   Debit Spreads, and Short Iron Condor all explicitly approved** (plus butterflies,
+   condors, CSPs, long puts/calls, straddles/strangles, collar, protective puts).
+   **All three engines are tradeable** — premium-harvest (credit spreads), breakout
+   (debit verticals), earnings (iron condors). No options-permission blocker remains.
 2. **OpenAPI availability in Canada.** The OpenAPI's options endpoints exist, but
    regional coverage differs (e.g. the Malaysia launch was stocks/ETFs only).
    Confirm WeBull **Canada** exposes the OpenAPI *options* endpoints to retail.
