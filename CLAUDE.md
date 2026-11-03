@@ -20,11 +20,11 @@ losses; we never promise gains. Nothing here is financial/legal/tax advice.
 4. **Paper is the default.** `cli.py go-live` is disabled; live needs a multi-gate ramp (not built yet).
 5. **Never commit secrets.** `.env`, `config/config.yaml`, `data/`, `exports/`, `dashboard/out/` are gitignored.
 6. **Fill-aware lifecycle:** positions are `open` only when filled, `closed` only when filled; `pending` = working order (counts for risk, not expected at broker by reconcile).
-7. **Test everything that touches money/risk.** 194 tests pass via `python -m tests.run` (also pytest-compatible). Add a regression test for every fix.
+7. **Test everything that touches money/risk.** 207 tests pass via `python -m tests.run` (also pytest-compatible). Add a regression test for every fix.
 
 ## Architecture (key files)
 - `core/risk.py` — the gate. `core/execution.py` — the cycle (manage → size → gate → advisor veto → fill-aware place → reconcile). `core/manage.py` — exits/management + pending-close finalizer. `core/positions.py` — structure-aware P&L/exits (4 verticals + iron condor). `core/sizing.py` — fixed-fractional sizing. `core/costs.py` + `core/performance.py` — cost model + metrics + graduation gate. `core/reconcile.py` — broker-truth diff. `core/store.py` — SQLite state.
-- `core/brokers/` — `base.py` (interface), `sim.py` (deterministic, no keys), `ibkr.py` (real, paper), `alpaca.py`, `factory.py` (paper-only, sim fallback).
+- `core/brokers/` — `base.py` (interface), `sim.py` (deterministic, no keys), `ibkr.py` (real, paper), `alpaca.py`, `snaptrade.py` (READ-ONLY WeBull CA account truth; fail-closed on stale data; cannot place orders), `factory.py` (paper-only, sim fallback).
 - `strategies/` — `premium_harvest.py` (put credit spreads), `breakout.py` (debit verticals), `earnings.py` (iron condors).
 - `core/data/` — DataProvider interface + Finnhub/Tiingo/FMP/AlphaVantage + DataHub + research brief. `core/data/iv` bootstrap lives in store/execution.
 - `agent/advisor.py` — the veto-only reasoning layer.
@@ -59,7 +59,15 @@ tax export; pro dashboard. **40+ bugs killed across ~9 adversarial review rounds
 **Next, in priority:** (1) IBKR paper connect [needs the user's machine]; (2) the
 guarded go-live ramp; (3) sector caps; (4) more data (Polygon/options flow).
 
-> **NEXT SESSION START HERE:** build the guarded go-live ramp on branch
+> **PLATFORM PIVOT (2026-11):** the operator's broker is now **WeBull Canada**
+> (Level 3 options incl. credit/debit spreads + iron condors, margin account).
+> WeBull CA has no self-serve API; **SnapTrade is the only route** (confirmed by
+> WeBull CA support). Read **`docs/15-webull-integration.md`** first. Branch:
+> **`aistudios/webull-integration`**. Step 3 (read-only SnapTrade adapter) is
+> built; next: live-verify it with the operator's SnapTrade keys, then
+> preview-only orders. The go-live gate design below still applies.
+>
+> **NEXT SESSION START HERE (IBKR-era plan):** build the guarded go-live ramp on branch
 > **`aistudios/phase4-ibkr-live`**. Full task brief + agent plan:
 > **`docs/14-next-go-live-ramp.md`**. Cardinal rule: an LLM must satisfy NONE of
 > the go-live gates; build the integration by hand, then review it with a Workflow.

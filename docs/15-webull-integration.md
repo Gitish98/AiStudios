@@ -185,3 +185,26 @@ so seconds of latency cannot worsen a fill past the limit. The real risks are:
 2. **Stale account/fill state** → fill-aware lifecycle + reconcile already guard
    this; add a freshness check (skip the cycle if SnapTrade data is stale).
 3. Limit orders only. Keep the broker adapter swappable for a future direct API.
+
+## Step 3 BUILT: read-only SnapTrade adapter (2026-11-03)
+`core/brokers/snaptrade.py` + `tests/test_snaptrade.py` (13 offline tests).
+- Reads balances (account currency only — never sums CAD+USD), stock positions,
+  option legs (strike/right/expiry for reconcile), and open orders.
+- **Fail-closed freshness:** every account/position read checks the holdings sync
+  timestamp; missing or older than `snaptrade.max_staleness_minutes` (30) raises
+  `SnapTradeStale` → reconcile reports `broker_unreachable`, never "clean".
+- **Cannot trade:** `place_order` returns rejected with no network call;
+  `cancel_order` is a no-op; `is_paper=False` so the gate also rejects.
+- Not a market-data source (quotes/chains raise unless a data adapter is injected).
+- CLI: `python cli.py snaptrade-status`, `python cli.py reconcile --broker snaptrade`.
+
+Setup on the droplet (.env, never git): SNAPTRADE_CLIENT_ID, SNAPTRADE_CONSUMER_KEY,
+SNAPTRADE_USER_ID, SNAPTRADE_USER_SECRET, SNAPTRADE_ACCOUNT_ID.
+
+**To verify on first live connect (unverified until then):** request signing
+scheme, endpoint paths (`/accounts/{id}`, `/balances`, `/positions`, `/options`,
+`/orders`) and response field names. The chat's SnapTrade connector is linked under
+SnapTrade's MCP app; your own API keys may require **re-linking WeBull CA under
+your own SnapTrade client ID** to get a user ID/secret the bot can use.
+Note: account balances are in **CAD**; the risk gate's dollar limits assume the
+account currency — confirm before any execution work.

@@ -42,6 +42,13 @@ brokers:
   ibkr_port: 4002                # IB Gateway PAPER (live=4001; TWS paper=7497)
   ibkr_client_id: 7
 
+# ── SnapTrade (READ-ONLY real-account truth for WeBull Canada, docs/15) ──────
+# Used by `cli.py snaptrade-status` and `cli.py reconcile --broker snaptrade`.
+# Credentials live in .env (SNAPTRADE_*). Not an execution broker.
+snaptrade:
+  account_id: ""                 # or SNAPTRADE_ACCOUNT_ID in .env
+  max_staleness_minutes: 30      # older holdings sync -> fail closed (no trading)
+
 # ── Reasoning layer (Claude advisor — VETO-ONLY) ─────────────────────────────
 # When enabled AND an ANTHROPIC_API_KEY is set, Claude reviews each gate-APPROVED
 # trade and may only DROP it (never add one, never raise size, never bypass the

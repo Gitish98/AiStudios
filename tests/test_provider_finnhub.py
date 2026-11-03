@@ -37,7 +37,7 @@ NEWS = [
 
 EARNINGS = {
     "earningsCalendar": [
-        {"date": "2026-07-15", "hour": "amc", "epsEstimate": 1.23},
+        {"date": "2099-07-15", "hour": "amc", "epsEstimate": 1.23},
         {"date": "2026-01-01", "hour": "bmo", "epsEstimate": 0.5},
     ]
 }
@@ -80,7 +80,7 @@ def test_get_earnings():
     p = FinnhubProvider(api_key="k",
                         http=_fake_http({"calendar/earnings": EARNINGS}))
     e = p.get_earnings("AAPL")
-    assert e == {"date": "2026-07-15", "time": "amc", "eps_estimate": 1.23}
+    assert e == {"date": "2099-07-15", "time": "amc", "eps_estimate": 1.23}
 
 
 def test_get_earnings_none():
