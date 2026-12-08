@@ -6,7 +6,7 @@
 
 ## What this is
 **AiStudios** — an agentic, **paper-first** options trading system for US equities/
-ETFs (Ontario operator, **IBKR**, non-registered **margin** account, defined-risk
+ETFs (**IBKR** paper by default, defined-risk
 only). Claude reasons; deterministic Python owns the math, risk, and execution.
 
 **Ethos (do not drift from this):** honest over optimistic. It is a *bounded-risk
@@ -24,7 +24,7 @@ losses; we never promise gains. Nothing here is financial/legal/tax advice.
 
 ## Architecture (key files)
 - `core/risk.py` — the gate. `core/execution.py` — the cycle (manage → size → gate → advisor veto → fill-aware place → reconcile). `core/manage.py` — exits/management + pending-close finalizer. `core/positions.py` — structure-aware P&L/exits (4 verticals + iron condor). `core/sizing.py` — fixed-fractional sizing. `core/costs.py` + `core/performance.py` — cost model + metrics + graduation gate. `core/reconcile.py` — broker-truth diff. `core/store.py` — SQLite state.
-- `core/brokers/` — `base.py` (interface), `sim.py` (deterministic, no keys), `ibkr.py` (real, paper), `alpaca.py`, `snaptrade.py` (READ-ONLY WeBull CA account truth; fail-closed on stale data; cannot place orders), `factory.py` (paper-only, sim fallback).
+- `core/brokers/` — `base.py` (interface), `sim.py` (deterministic, no keys), `ibkr.py` (real, paper), `alpaca.py`, `snaptrade.py` (READ-ONLY account truth for brokers without a trading API; fail-closed on stale data; cannot place orders), `factory.py` (paper-only, sim fallback).
 - `strategies/` — `premium_harvest.py` (put credit spreads), `breakout.py` (debit verticals), `earnings.py` (iron condors).
 - `core/data/` — DataProvider interface + Finnhub/Tiingo/FMP/AlphaVantage + DataHub + research brief. `core/data/iv` bootstrap lives in store/execution.
 - `agent/advisor.py` — the veto-only reasoning layer.
@@ -114,13 +114,10 @@ fixed, in order of danger:
 9. **Correlation + overnight caps** were configured and documented as enforced while
    no code evaluated them.
 
-> **PLATFORM PIVOT (2026-11):** the operator's broker is now **WeBull Canada**
-> (Level 3 options incl. credit/debit spreads + iron condors, margin account).
-> WeBull CA has no self-serve API; **SnapTrade is the only route** (confirmed by
-> WeBull CA support). Read **`docs/15-webull-integration.md`** first. Branch:
-> **`aistudios/webull-integration`**. Step 3 (read-only SnapTrade adapter) is
-> built; next: live-verify it with the operator's SnapTrade keys, then
-> preview-only orders. The go-live gate design below still applies.
+> **SnapTrade (read-only):** an adapter for brokers that expose no self-serve
+> API. It reads account truth only and cannot place orders. See
+> **`docs/15-webull-integration.md`**. Next: live-verify, then preview-only orders.
+> The go-live gate design below still applies.
 >
 > **NEXT SESSION START HERE (IBKR-era plan):** build the guarded go-live ramp on branch
 > **`aistudios/phase4-ibkr-live`**. Full task brief + agent plan:
