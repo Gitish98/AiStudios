@@ -178,7 +178,7 @@ an always-on cloud VM running one cycle each weekday. 434 tests pass. 40+ bugs k
   never sufficient.
 - **Broker coverage:** IBKR (paper, validated) and Alpaca. A **read-only** SnapTrade adapter
   (account truth for brokers without an API, e.g. WeBull Canada; cannot place orders, fails
-  closed on stale data) is on `core/brokers/snaptrade.py`.
+  closed on stale data) lives in `core/brokers/snaptrade.py`.
 - Earnings/news engines need a provider key, else they stand aside (loudly). Sector/correlation
   caps are deferred.
 
