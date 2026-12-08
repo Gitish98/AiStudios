@@ -192,10 +192,23 @@ def _store_with_spread(tmp):
 
 
 def test_reconcile_in_sync_against_snaptrade():
+    # Only the tracked spread is at the broker -> clean.
+    with tempfile.TemporaryDirectory() as tmp:
+        store = _store_with_spread(tmp)
+        rep = reconcile(_adapter(_base_routes(**{"/positions": []})), store)
+        assert rep["ok"], rep
+        store.close()
+
+
+def test_reconcile_flags_untracked_stock_at_snaptrade():
+    # Shares we never traded (e.g. an assignment) must surface as critical drift,
+    # not be silently ignored.
     with tempfile.TemporaryDirectory() as tmp:
         store = _store_with_spread(tmp)
         rep = reconcile(_adapter(_base_routes()), store)
-        assert rep["ok"], rep
+        assert not rep["ok"]
+        kinds = [d["kind"] for d in rep["drift"]]
+        assert kinds == ["untracked_equity_at_broker"], rep
         store.close()
 
 

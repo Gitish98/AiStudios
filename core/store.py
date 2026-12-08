@@ -32,6 +32,19 @@ class Store:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
+        # Two processes CAN touch this store (a cron overrun meeting the next
+        # slot, or a manual run beside the cron — belt to the wrapper's flock
+        # braces): wait out short lock contention instead of raising, and use WAL
+        # on the production DB so a reader never blocks the writer. WAL only for
+        # the default path — tests use throwaway DBs where WAL's sidecar files
+        # complicate Windows tempdir cleanup.
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        self._wal = db_path is None
+        if db_path is None:
+            try:
+                self.conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.Error:
+                pass
         self._migrate()
 
     def _migrate(self) -> None:
@@ -68,6 +81,11 @@ class Store:
                 PRIMARY KEY (symbol, asof)
             )""")
         c.execute("""
+            CREATE TABLE IF NOT EXISTS fx_rates (
+                asof TEXT PRIMARY KEY,      -- YYYY-MM-DD
+                usdcad REAL NOT NULL        -- CAD per 1 USD (IB's ExchangeRate)
+            )""")
+        c.execute("""
             CREATE TABLE IF NOT EXISTS positions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 client_order_id TEXT,
@@ -91,8 +109,31 @@ class Store:
                 closed_ts TEXT,
                 exit_reason TEXT,
                 exit_value_ps REAL,
-                realized_pnl REAL           -- dollars
+                realized_pnl REAL,          -- dollars (from INTENDED prices)
+                -- Realized execution economics. Captured at fill time because IB's
+                -- trades() feed is session-scoped: a fill price not recorded the
+                -- same day is gone forever. Without these, every P&L number is a
+                -- restatement of our own mid-price assumptions. See core/fills.py.
+                entry_fill_ps REAL,         -- broker fill, our signed-credit convention
+                exit_fill_ps REAL,
+                entry_slip_ps REAL,         -- + = adverse vs intent
+                exit_slip_ps REAL
             )""")
+        # Migrate existing DBs (the VM has months of rows) — add any missing column.
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(positions)")}
+        for col in ("entry_fill_ps", "exit_fill_ps", "entry_slip_ps", "exit_slip_ps",
+                    "last_mark_ps", "unrealized_pnl"):
+            if col not in have:
+                c.execute(f"ALTER TABLE positions ADD COLUMN {col} REAL")
+        if "last_mark_ts" not in have:
+            c.execute("ALTER TABLE positions ADD COLUMN last_mark_ts TEXT")
+        if "fill_mode" not in have:
+            # paper|live provenance on every captured fill. IBKR paper fills limit
+            # orders optimistically (near mid, no queue), so the slippage series —
+            # the number the edge verdict rests on — is a LOWER bound until it
+            # contains live fills. The verdict must carry that caveat with data,
+            # not memory.
+            c.execute("ALTER TABLE positions ADD COLUMN fill_mode TEXT")
         self.conn.commit()
 
     # ── journal ──────────────────────────────────────────────────────────────
@@ -157,6 +198,25 @@ class Store:
             "SELECT * FROM orders ORDER BY ts DESC LIMIT ?", (limit,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+    # ── FX history (for the dashboard's CAD/USD equity views) ───────────────
+    def record_fx_rate(self, asof: str, usdcad: float) -> None:
+        """One USD/CAD rate per day. The account is CAD-base but equity was only
+        ever journaled in USD; without the day's rate the CAD view of history
+        cannot be shown honestly (interpolating one would fabricate data)."""
+        if not usdcad or usdcad <= 0:
+            return
+        self.conn.execute(
+            "INSERT OR REPLACE INTO fx_rates (asof, usdcad) VALUES (?, ?)",
+            (str(asof)[:10], round(float(usdcad), 6)))
+        self.conn.commit()
+
+    def get_fx_rates(self) -> dict:
+        try:
+            return {r["asof"]: r["usdcad"] for r in
+                    self.conn.execute("SELECT asof, usdcad FROM fx_rates")}
+        except Exception:
+            return {}
 
     # ── IV-rank history bootstrap ────────────────────────────────────────────
     def record_iv_snapshot(self, symbol: str, asof: str, atm_iv: float) -> None:
@@ -229,6 +289,181 @@ class Store:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def _fill_mode(self) -> str:
+        """paper | live | sim. The SIM adapter fills every order at its limit
+        by construction, so its slippage is exactly 0.0 — a fact about the
+        simulator, not a measurement. Stamping those rows 'sim' lets the cost
+        model refuse to count them as evidence (second-round review)."""
+        if (self.get_kv("broker") or "") == "sim":
+            return "sim"
+        return self.get_kv("mode") or "paper"
+
+    def record_entry_fill(self, pos_id: int, fill_ps: Optional[float],
+                          slip_ps: Optional[float]) -> None:
+        """Persist realized ENTRY execution. Called the moment a fill is observed —
+        the broker's fill feed is session-scoped, so this is a one-shot capture."""
+        if fill_ps is None and slip_ps is None:
+            return
+        self.conn.execute(
+            "UPDATE positions SET entry_fill_ps = ?, entry_slip_ps = ?, "
+            "fill_mode = COALESCE(fill_mode, ?) WHERE id = ?",
+            (fill_ps, slip_ps, self._fill_mode(), pos_id))
+        self.conn.commit()
+
+    def record_exit_fill(self, pos_id: int, fill_ps: Optional[float],
+                         slip_ps: Optional[float]) -> None:
+        """Persist realized EXIT execution (see record_entry_fill)."""
+        if fill_ps is None and slip_ps is None:
+            return
+        self.conn.execute(
+            "UPDATE positions SET exit_fill_ps = ?, exit_slip_ps = ?, "
+            "fill_mode = COALESCE(fill_mode, ?) WHERE id = ?",
+            (fill_ps, slip_ps, self._fill_mode(), pos_id))
+        self.conn.commit()
+
+    def record_mark(self, pos_id: int, mark_ps: Optional[float],
+                    unrealized: Optional[float], ts: str) -> None:
+        """Persist the management pass's valuation of an open position, so the
+        store-only dashboard can show live P&L without touching a broker."""
+        self.conn.execute(
+            "UPDATE positions SET last_mark_ps=?, unrealized_pnl=?, last_mark_ts=? "
+            "WHERE id=?", (mark_ps, unrealized, ts, pos_id))
+        self.conn.commit()
+
+    # ── assignment-review freeze ─────────────────────────────────────────────
+    # When the broker's book diverges from ours in a way that smells like
+    # ASSIGNMENT (stray shares, a half-held spread), the safe reflex is to stop
+    # trading that underlying entirely — no new entries, no blind closes — until
+    # a human looks. The freeze is per-underlying, journaled, and cleared only by
+    # `python cli.py unfreeze <SYM>`. Deliberately NOT auto-clearing: the whole
+    # point is that the situation needs eyes.
+    def frozen_underlyings(self) -> dict:
+        raw = self.get_kv("frozen_underlyings")
+        try:
+            return json.loads(raw) if raw else {}
+        except Exception:
+            return {}
+
+    def freeze_underlying(self, symbol: str, reason: str) -> None:
+        sym = (symbol or "").upper()
+        if not sym:
+            return
+        froz = self.frozen_underlyings()
+        if sym not in froz:                       # idempotent; keep first reason
+            from datetime import datetime, timezone
+            froz[sym] = {"reason": reason,
+                         "ts": datetime.now(timezone.utc).isoformat()}
+            self.set_kv("frozen_underlyings", json.dumps(froz))
+
+    def unfreeze_underlying(self, symbol: str) -> bool:
+        sym = (symbol or "").upper()
+        froz = self.frozen_underlyings()
+        if sym in froz:
+            del froz[sym]
+            self.set_kv("frozen_underlyings", json.dumps(froz))
+            return True
+        return False
+
+    def adopt_partial_fill(self, pos_id: int, filled_contracts: int) -> None:
+        """Resize a partially-filled position to what the broker ACTUALLY holds and
+        mark it open so it gets managed.
+
+        max_loss scales with contract count, so it must be rescaled or the risk
+        gate will keep reserving budget for size that was never filled. Per-share
+        fields (entry_credit_ps, strikes, width) are unchanged by definition."""
+        row = self.conn.execute(
+            "SELECT contracts, max_loss FROM positions WHERE id = ?", (pos_id,)).fetchone()
+        if row is None or not row["contracts"]:
+            return
+        scale = float(filled_contracts) / float(row["contracts"])
+        self.conn.execute(
+            "UPDATE positions SET status='open', contracts=?, max_loss=? WHERE id=?",
+            (int(filled_contracts), round(float(row["max_loss"] or 0.0) * scale, 2), pos_id))
+        self.conn.commit()
+
+    def split_closed_units(self, pos_id: int, units: int, closed_asof: str,
+                           closed_ts: str, exit_reason: str, exit_value_ps: float,
+                           realized_pnl: float, exit_fill_ps=None,
+                           exit_slip_ps=None) -> Optional[int]:
+        """Book `units` of an OPEN position as a CLOSED row of their own and
+        shrink the original to the remainder. Returns the new row's id, or None
+        when `units` is not strictly inside (0, contracts).
+
+        For a partially filled close. Before 2026-09-09 the closed portion was
+        journaled and discarded — 'no recoverable fill price' — so six contracts
+        closed at a small profit would have vanished from the record while the
+        account kept the money. The execution report has the price; this books
+        it. The closed row carries the measured exit; the remainder keeps being
+        managed as the same position with a smaller size."""
+        row = self.conn.execute("SELECT * FROM positions WHERE id = ?", (pos_id,)).fetchone()
+        if row is None:
+            return None
+        total = int(row["contracts"] or 0)
+        units = int(units)
+        if units <= 0 or units >= total:
+            return None
+        d = dict(row)
+        d.pop("id", None)
+        scale = units / float(total)
+        base_max = float(row["max_loss"] or 0.0)
+        d.update({
+            "status": "closed", "contracts": units,
+            "max_loss": round(base_max * scale, 2),
+            "closed_asof": closed_asof, "closed_ts": closed_ts,
+            "exit_reason": exit_reason, "exit_value_ps": exit_value_ps,
+            "realized_pnl": realized_pnl,
+            "exit_fill_ps": exit_fill_ps, "exit_slip_ps": exit_slip_ps,
+            # A distinct id so order dedup and overlap checks never see two rows
+            # claiming one order; the suffix keeps the parentage legible.
+            "client_order_id": f"{d.get('client_order_id') or ''}#part{units}",
+            "fill_mode": d.get("fill_mode") or (self.get_kv("mode") or "paper"),
+        })
+        cols = list(d.keys())
+        cur = self.conn.execute(
+            f"INSERT INTO positions ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+            tuple(d[c] for c in cols))
+        new_id = cur.lastrowid
+        remaining = total - units
+        self.conn.execute(
+            "UPDATE positions SET contracts = ?, max_loss = ? WHERE id = ?",
+            (remaining, round(base_max * remaining / float(total), 2), pos_id))
+        self.conn.commit()
+        return new_id
+
+    def book_closed_units_already_resized(self, pos_id: int, units: int, closed_asof: str,
+                                          closed_ts: str, exit_reason: str,
+                                          exit_value_ps, realized_pnl: float,
+                                          exit_fill_ps=None, exit_slip_ps=None) -> Optional[int]:
+        """Book `units` as a closed row for a position that was ALREADY resized
+        to its remainder (a partial adopted without a price, priced later). The
+        original row is untouched. Refuses if a '#part<units>' row for this
+        parent already exists."""
+        row = self.conn.execute("SELECT * FROM positions WHERE id = ?", (pos_id,)).fetchone()
+        if row is None or int(units) <= 0:
+            return None
+        d = dict(row)
+        d.pop("id", None)
+        parent = str(d.get("client_order_id") or "")
+        suffix = f"{parent}#part{int(units)}"
+        if self.conn.execute("SELECT 1 FROM positions WHERE client_order_id = ?", (suffix,)).fetchone():
+            return None
+        n_rem = int(row["contracts"] or 0)
+        per_unit_max = (float(row["max_loss"] or 0.0) / n_rem) if n_rem else 0.0
+        d.update({"status": "closed", "contracts": int(units),
+                  "max_loss": round(per_unit_max * int(units), 2),
+                  "closed_asof": closed_asof, "closed_ts": closed_ts,
+                  "exit_reason": exit_reason, "exit_value_ps": exit_value_ps,
+                  "realized_pnl": realized_pnl,
+                  "exit_fill_ps": exit_fill_ps, "exit_slip_ps": exit_slip_ps,
+                  "client_order_id": suffix,
+                  "fill_mode": d.get("fill_mode") or self._fill_mode()})
+        cols = list(d.keys())
+        cur = self.conn.execute(
+            f"INSERT INTO positions ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+            tuple(d[c] for c in cols))
+        self.conn.commit()
+        return cur.lastrowid
+
     def set_position_status(self, pos_id: int, status: str) -> None:
         self.conn.execute("UPDATE positions SET status = ? WHERE id = ?", (status, pos_id))
         self.conn.commit()
@@ -261,4 +496,12 @@ class Store:
         self.set_kv("kill_switch", "1" if on else "0")
 
     def close(self) -> None:
+        # Fold the WAL back into the main file so a plain single-file copy of
+        # portfolio.db (the documented backup path) stays complete — without
+        # this, the newest trades live only in portfolio.db-wal.
+        if getattr(self, "_wal", False):
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
         self.conn.close()

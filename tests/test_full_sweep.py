@@ -203,6 +203,7 @@ def test_pending_close_finalizes_when_filled():
     from core.brokers.base import OrderResult
 
     class FillsLater(SimAdapter):
+        name = "ibkr_paper"   # impersonates a REAL broker: the finalizers refuse sim
         def list_orders(self):
             return [OrderResult(accepted=True, client_order_id="CLOSE-o",
                                 status="filled", filled_qty=2)]
@@ -272,6 +273,7 @@ def test_pending_entry_finalizes_on_fill_and_drops_on_reject():
                 "entry_credit_ps": 0.26, "max_loss": 74}
 
     class Orders(SimAdapter):
+        name = "ibkr_paper"   # impersonates a REAL broker: the finalizers refuse sim
         def list_orders(self):
             return [OrderResult(accepted=True, client_order_id="fill", status="filled", filled_qty=2),
                     OrderResult(accepted=True, client_order_id="dead", status="canceled", filled_qty=0)]
@@ -364,6 +366,7 @@ def test_dropped_entry_unblocks_same_day_reentry():
         assert store.has_order(coid) is True   # blocked before finalize
 
         class Canceled(SimAdapter):
+            name = "ibkr_paper"   # impersonates a REAL broker
             def list_orders(self):
                 return [OrderResult(accepted=True, client_order_id=coid,
                                     status="Cancelled", filled_qty=0)]
@@ -381,3 +384,476 @@ def test_debit_vertical_notional_not_double_counted():
         limit_price=1.00, strategy="call_debit_spread", est_credit=-100.0,
         max_loss=100.0, underlying="SPY")
     assert _notional(o) == 100.0      # net debit ×100, NOT 2×100×1.00 = 200
+
+
+def test_pending_close_handles_a_live_unfilled_order_without_crashing():
+    """REGRESSION (critical): _finalize_pending_closes referenced `st` after the
+    assignment was removed, so the FIRST time a close order was seen alive-but-
+    unfilled — the NORMAL case for a limit close — it raised NameError, which
+    escaped manage -> run_cycle -> cmd_run_cycle and aborted the whole cycle.
+    The bot would be bricked holding a live short-premium position it could never
+    manage or exit, with a nonzero exit code as the only symptom."""
+    import json, tempfile
+    from pathlib import Path
+    from core.manage import _finalize_pending_closes
+    from core.store import Store
+
+    class _O:
+        def __init__(self, status):
+            self.client_order_id = "CLOSE-x"
+            self.status = status
+            self.filled_qty = 0.0
+            self.filled_avg_price = 0.0
+
+    class _A:
+        def __init__(self, status):
+            self._s = status
+        def list_orders(self):
+            return [_O(self._s)]
+
+    for status in ("Submitted", "PreSubmitted", "Cancelled", "Inactive"):
+        with tempfile.TemporaryDirectory() as td:
+            store = Store(Path(td) / "p.db")
+            store.set_kv("pending_closes", json.dumps({
+                "1": {"coid": "CLOSE-x", "reason": "profit_target",
+                      "exit_value_ps": 0.10, "realized_pnl": 50.0}}))
+            # Must not raise for ANY status — the bug hit every non-filled branch.
+            pend = _finalize_pending_closes(_A(status), store, "2026-07-29")
+            if status in ("Cancelled", "Inactive"):
+                assert "1" not in pend, f"{status} should clear the pending entry"
+            else:
+                assert "1" in pend, f"{status} should stay pending"
+            store.close()
+
+
+def test_missing_quote_yields_no_mark_not_a_fabricated_zero():
+    """REGRESSION (critical): IB sends NaN for an absent quote and the adapter
+    collapses NaN to 0.0, so a quote-less contract looked like bid=ask=last=0 and
+    OptionContract.mid returned 0.0. For a SHORT credit spread a 0.0 mark reads as
+    MAXIMUM PROFIT and fires the profit-target exit — closing a live position at a
+    fabricated price on missing data. Absence must be None."""
+    from core.brokers.base import OptionContract
+    from core.manage import _usable_mid, mark_spread_value_ps
+
+    def _c(strike, bid, ask, last=0.0):
+        return OptionContract(symbol="X", underlying="QQQ", expiration="2026-08-28",
+                              strike=strike, option_type="put", bid=bid, ask=ask,
+                              last=last, dte=30)
+
+    assert _usable_mid(_c(645, 0.0, 0.0)) is None      # no data at all
+    assert _usable_mid(_c(645, 1.0, 1.2)) == 1.1       # real quote
+    assert _usable_mid(_c(645, 0.0, 0.0, 0.95)) == 0.95  # last-only fallback
+
+    class _A:
+        name = "fake"
+        def get_option_chain(self, u, exp=None):
+            return [_c(645, 0.0, 0.0), _c(640, 0.0, 0.0)]   # both quote-less
+
+    pos = {"underlying": "QQQ", "expiration": "2026-08-28", "structure": "put_credit_spread",
+           "family": "put", "short_strike": 645.0, "long_strike": 640.0, "contracts": 1}
+    # Must be None (hold), NOT 0.0 (which evaluate_exit would read as max profit).
+    assert mark_spread_value_ps(_A(), pos) is None
+
+
+def test_stranded_pending_entry_is_resolved_against_broker_positions():
+    """REGRESSION (critical): with one cron process per run, an order that filled
+    between cycles is simply ABSENT from the session-scoped order feed. Treating
+    that as 'still working' stranded the row as immortally pending — never managed,
+    never exited, still consuming risk budget, with a real position live at the
+    broker. Resolve against POSITIONS, which are repopulated on every connect."""
+    import tempfile
+    from pathlib import Path
+    from core.brokers.base import Position
+    from core.execution import _finalize_pending_entries
+    from core.store import Store
+
+    def _row(store, asof):
+        return store.open_position({
+            "client_order_id": "AIS-x", "strategy": "premium_harvest",
+            "structure": "put_credit_spread", "family": "put", "is_credit": 1,
+            "underlying": "QQQ", "status": "pending", "opened_asof": asof,
+            "opened_ts": asof + "T14:00:00+00:00", "expiration": "2026-08-28",
+            "contracts": 1, "short_strike": 645.0, "long_strike": 640.0, "width": 5.0,
+            "legs_json": "[]", "entry_credit_ps": 0.92, "max_loss": 408.0})
+
+    def _leg(strike, qty):
+        return Position(symbol="QQQ", qty=qty, avg_price=0.0, market_value=0.0,
+                        asset_class="option", underlying="QQQ",
+                        option_expiration="2026-08-28", option_strike=strike,
+                        option_right="P")
+
+    class _A:
+        name = "ibkr_paper"
+        def __init__(self, held): self._held = held
+        def list_orders(self): return []          # order feed has rolled over
+        def get_positions(self): return self._held
+
+    # (a) Broker HOLDS both legs -> the entry filled: promote to open.
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        pid = _row(st, "2026-07-01")
+        _finalize_pending_entries(_A([_leg(645.0, -1), _leg(640.0, +1)]), st)
+        assert [p["id"] for p in st.get_open_positions()] == [pid]
+        st.close()
+
+    # (b) Broker holds NOTHING and the row is from a previous day -> the DAY order
+    #     died unfilled: drop it so it stops consuming risk budget forever.
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        _row(st, "2026-07-01")
+        _finalize_pending_entries(_A([]), st)
+        assert st.get_active_positions() == []
+        st.close()
+
+    # (c) Only ONE leg held -> a PARTIAL fill. Must NOT be promoted (it is not a
+    #     complete defined-risk structure) and must NOT be deleted (the broker
+    #     holds real, possibly unhedged exposure). Stay pending + flag loudly.
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        _row(st, "2026-07-01")
+        _finalize_pending_entries(_A([_leg(645.0, -1)]), st)
+        assert len(st.get_pending_positions()) == 1, "partial fill must not be deleted"
+        assert st.get_open_positions() == [], "partial fill must not be promoted"
+        flagged = st.conn.execute(
+            "SELECT COUNT(*) FROM journal WHERE kind='partial_fill_detected'").fetchone()[0]
+        assert flagged == 1, "a partial fill must be flagged for a human"
+        st.close()
+
+
+def test_partial_fill_is_adopted_not_deleted_when_the_order_dies():
+    """REGRESSION from the FIRST REAL TRADE (2026-07-29).
+
+    We ordered a 10-contract SPY 736/735 put debit spread. ONE contract filled;
+    the remainder expired with the DAY order, and IB reported the order as
+    Cancelled with filled_qty=0.0 while still holding the 1-contract spread.
+
+    The old code saw a dead status and DELETED the position row — which would have
+    left a real, live position at the broker with nothing in the system tracking
+    it: never managed, never exited, riding to expiry. Adopt broker truth instead,
+    rescaling contracts and max_loss to what actually filled."""
+    import tempfile
+    from pathlib import Path
+    from core.brokers.base import Position
+    from core.execution import _finalize_pending_entries, _held_units
+    from core.store import Store
+
+    def _row(store):
+        return store.open_position({
+            "client_order_id": "AIS-44f1", "strategy": "volatility_breakout",
+            "structure": "put_debit_spread", "family": "put", "is_credit": 0,
+            "underlying": "SPY", "status": "pending", "opened_asof": "2026-07-29",
+            "opened_ts": "2026-07-29T14:01:32+00:00", "expiration": "2026-08-31",
+            "contracts": 10, "short_strike": 735.0, "long_strike": 736.0, "width": 1.0,
+            "legs_json": "[]", "entry_credit_ps": 0.31, "max_loss": 310.0})
+
+    def _leg(strike, qty):
+        return Position(symbol="SPY", qty=qty, avg_price=0.0, market_value=0.0,
+                        asset_class="option", underlying="SPY",
+                        option_expiration="2026-08-31", option_strike=strike,
+                        option_right="P")
+
+    class _O:
+        client_order_id = "AIS-44f1"
+        status = "Cancelled"          # exactly what IB reported
+        filled_qty = 0.0              # ...even though 1 contract DID fill
+        filled_avg_price = 0.0
+
+    class _A:
+        name = "ibkr_paper"
+        def __init__(self, held): self._held = held
+        def list_orders(self): return [_O()]
+        def get_positions(self): return self._held
+
+    # The real broker state: 1 complete spread held out of 10 ordered.
+    held_legs = [_leg(735.0, -1.0), _leg(736.0, +1.0)]
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        pid = _row(st)
+        _finalize_pending_entries(_A(held_legs), st)
+        openp = st.get_open_positions()
+        assert len(openp) == 1, "a partially-filled position must NOT be deleted"
+        assert openp[0]["id"] == pid
+        assert openp[0]["contracts"] == 1, "must adopt the ACTUAL filled size"
+        assert openp[0]["max_loss"] == 31.0, "max_loss must rescale with size"
+        flagged = st.conn.execute(
+            "SELECT COUNT(*) FROM journal WHERE kind='partial_fill_adopted'").fetchone()[0]
+        assert flagged == 1
+        st.close()
+
+    # Nothing held at the broker -> the order truly died unfilled -> delete.
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        _row(st)
+        _finalize_pending_entries(_A([]), st)
+        assert st.get_active_positions() == []
+        st.close()
+
+    # _held_units counts COMPLETE structures, not raw legs.
+    row = {"structure": "put_debit_spread", "family": "put", "underlying": "SPY",
+           "expiration": "2026-08-31", "contracts": 10,
+           "short_strike": 735.0, "long_strike": 736.0}
+    from core.reconcile import _leg_key
+    held = {_leg_key("SPY", "2026-08-31", 735.0, "P"): -3.0,
+            _leg_key("SPY", "2026-08-31", 736.0, "P"): +2.0}
+    assert _held_units(row, held) == 2, "limited by the smaller leg"
+
+
+def test_impossible_spread_value_is_rejected_not_clamped():
+    """REGRESSION from a LIVE five-day freeze (2026-07-30).
+
+    Stale after-hours quotes on a 1.00-wide SPY debit spread produced a raw value
+    >= 1.00. The old code clamped it to exactly the width — the maximum possible —
+    which read as 'profit target hit, +$69'. The system then placed a close at a
+    $1.00 limit on a spread actually worth 0.08.
+
+    A vertical cannot be worth <0 or >width; those are arbitrage bounds. A value
+    outside them means the QUOTES are bad, and clamping turns garbage into a
+    confident price at the boundary. It must be None (hold) instead."""
+    from core.manage import _sane_spread_value
+
+    assert _sane_spread_value(0.08, 1.0) == 0.08        # ordinary
+    assert _sane_spread_value(1.0, 1.0) == 1.0          # legitimately at max
+    assert _sane_spread_value(1.03, 1.0) == 1.0         # bid/ask noise -> clamp
+    assert _sane_spread_value(1.5, 1.0) is None         # impossible -> BAD DATA
+    assert _sane_spread_value(-0.5, 1.0) is None
+    # Wider spreads get a proportionally wider tolerance.
+    assert _sane_spread_value(5.2, 5.0) == 5.0
+    assert _sane_spread_value(7.0, 5.0) is None
+
+
+def test_vanished_close_order_releases_the_position():
+    """REGRESSION from the same live freeze. The close was a DAY order; it expired
+    unfilled and vanished from the broker feed entirely. `_finalize_pending_closes`
+    did `order not found -> continue`, so the position stayed in close_pending
+    FOREVER: skipped by management every cycle, never marked, never re-evaluated,
+    never exited — while its real value drifted into a genuine stop-loss it could
+    not act on. Resolve against POSITIONS, which are durable across sessions."""
+    import json, tempfile
+    from pathlib import Path
+    from core.brokers.base import Position
+    from core.manage import _finalize_pending_closes
+    from core.store import Store
+
+    def _seed(store):
+        pid = store.open_position({
+            "client_order_id": "AIS-x", "strategy": "volatility_breakout",
+            "structure": "put_debit_spread", "family": "put", "is_credit": 0,
+            "underlying": "SPY", "status": "open", "opened_asof": "2026-07-29",
+            "opened_ts": "2026-07-29T14:00:00+00:00", "expiration": "2026-08-31",
+            "contracts": 1, "short_strike": 735.0, "long_strike": 736.0, "width": 1.0,
+            "legs_json": "[]", "entry_credit_ps": 0.31, "max_loss": 31.0})
+        store.set_kv("pending_closes", json.dumps({str(pid): {
+            "coid": "CLOSE-AIS-x", "reason": "profit_target",
+            "exit_value_ps": 1.0, "realized_pnl": 69.0}}))
+        return pid
+
+    def _leg(strike, qty):
+        return Position(symbol="SPY", qty=qty, avg_price=100.0, market_value=0.0,
+                        asset_class="option", underlying="SPY",
+                        option_expiration="2026-08-31", option_strike=strike,
+                        option_right="P")
+
+    class _A:
+        name = "ibkr_paper"
+        def __init__(self, held): self._held = held
+        def list_orders(self): return []          # the close order is GONE
+        def get_positions(self): return self._held
+
+    # (a) Legs still held => the close never filled => release for re-evaluation.
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        pid = _seed(st)
+        pend = _finalize_pending_closes(_A([_leg(735.0, -1), _leg(736.0, 1)]), st, "2026-08-04")
+        assert str(pid) not in pend, "a vanished close must not freeze the position"
+        assert len(st.get_open_positions()) == 1, "position stays OPEN and manageable"
+        assert st.conn.execute(
+            "SELECT COUNT(*) FROM journal WHERE kind='close_expired'").fetchone()[0] == 1
+        st.close()
+
+    # (b) THIS position's legs gone while ANOTHER position's legs remain => the
+    #     close really did fill; record it. (The other-position leg is what proves
+    #     the feed is alive — see (c) for the empty-book case.)
+    other = Position(symbol="QQQ", qty=-1.0, avg_price=100.0, market_value=0.0,
+                     asset_class="option", underlying="QQQ",
+                     option_expiration="2026-09-18", option_strike=600.0,
+                     option_right="P")
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        pid = _seed(st)
+        pend = _finalize_pending_closes(_A([other]), st, "2026-08-04")
+        assert str(pid) not in pend
+        assert len(st.get_closed_positions()) == 1
+        st.close()
+
+    # (c) The broker book is COMPLETELY empty while we track an open position:
+    #     the signature of a paper-account reset, NOT of a fill. Booking "all my
+    #     closes filled at intended prices" off an empty book would fabricate P&L
+    #     with zero alarms. Must refuse to resolve and journal a critical event.
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        pid = _seed(st)
+        pend = _finalize_pending_closes(_A([]), st, "2026-08-04")
+        assert str(pid) in pend, "an empty broker book must not resolve anything"
+        assert len(st.get_closed_positions()) == 0
+        assert st.conn.execute(
+            "SELECT COUNT(*) FROM journal WHERE kind='broker_book_empty'").fetchone()[0] == 1
+        st.close()
+
+    # (d) THE WHOLE-ACCOUNT BUG (found independently by three reviewers within
+    #     hours of the original fix shipping): with a SECOND position's legs held
+    #     and THIS position's close filled+vanished, the old any-leg-anywhere check
+    #     said "still held" and RELEASED the close — a duplicate close would then
+    #     go out for legs the account no longer holds. Leg checks must be scoped
+    #     to the position. Same setup as (b); asserting the non-release explicitly.
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        pid = _seed(st)
+        _finalize_pending_closes(_A([other]), st, "2026-08-04")
+        released = st.conn.execute(
+            "SELECT COUNT(*) FROM journal WHERE kind='close_expired'").fetchone()[0]
+        assert released == 0, "another position's legs must NOT read as ours still held"
+        st.close()
+
+    # (e) PARTIAL: one of our legs alive, one gone — the assignment signature.
+    #     Neither a fill nor a release; flagged for a human, stays pending.
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        pid = _seed(st)
+        pend = _finalize_pending_closes(_A([_leg(736.0, 1)]), st, "2026-08-04")
+        assert str(pid) in pend, "a partially-held structure must stay pending"
+        assert len(st.get_closed_positions()) == 0
+        assert st.conn.execute(
+            "SELECT COUNT(*) FROM journal WHERE kind='close_ambiguous_assignment'"
+        ).fetchone()[0] == 1
+        st.close()
+
+
+def test_vanished_order_with_complete_units_is_adopted_not_flagged():
+    """REGRESSION from trade #2 (live, 2026-08-06/07): 5 of 10 contracts filled,
+    then the DAY order VANISHED from IB's session-scoped feed overnight — so the
+    dead-status branch (the only one that knew how to adopt) never fired, and the
+    o-is-None branch saw 'some legs held' and flagged partial_fill_detected for
+    two days while 5 real, complete, unmanaged spreads sat at the broker.
+
+    Complete units behind a vanished order must be ADOPTED (resized, promoted,
+    fill reconstructed); only LOPSIDED legs are the human-review signature."""
+    import tempfile
+    from pathlib import Path
+    from core.brokers.base import Position
+    from core.execution import _finalize_pending_entries
+    from core.store import Store
+
+    def _row(store):
+        return store.open_position({
+            "client_order_id": "AIS-q", "strategy": "premium_harvest",
+            "structure": "put_credit_spread", "family": "put", "is_credit": 1,
+            "underlying": "QQQ", "status": "pending", "opened_asof": "2026-08-05",
+            "opened_ts": "t", "expiration": "2026-09-04", "contracts": 10,
+            "short_strike": 695.0, "long_strike": 694.0, "width": 1.0,
+            "legs_json": "[]", "entry_credit_ps": 0.21, "max_loss": 790.0})
+
+    def _leg(strike, qty, avg):
+        return Position(symbol="QQQ", qty=qty, avg_price=avg, market_value=0.0,
+                        asset_class="option", underlying="QQQ",
+                        option_expiration="2026-09-04", option_strike=strike,
+                        option_right="P")
+
+    class _A:
+        name = "ibkr_paper"
+        def __init__(self, held): self._held = held
+        def list_orders(self): return []          # the feed forgot the order
+        def get_positions(self): return self._held
+
+    # The REAL live numbers: 5 complete spreads, short 695 @ 800.4969/contract,
+    # long 694 @ 780.8833 -> net credit ~0.1961/sh.
+    held = [_leg(695.0, -5.0, 800.4969), _leg(694.0, 5.0, 780.8833)]
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        pid = _row(st)
+        _finalize_pending_entries(_A(held), st)
+        opens = st.get_open_positions()
+        assert len(opens) == 1, "5 complete units must be ADOPTED, not flagged"
+        assert opens[0]["contracts"] == 5
+        assert opens[0]["max_loss"] == 395.0        # rescaled 790 * 5/10
+        assert abs(opens[0]["entry_fill_ps"] - 0.1961) < 0.001, "fill reconstructed"
+        n = st.conn.execute("SELECT COUNT(*) FROM journal "
+                            "WHERE kind='partial_fill_adopted'").fetchone()[0]
+        assert n == 1
+        flagged = st.conn.execute("SELECT COUNT(*) FROM journal "
+                                  "WHERE kind='partial_fill_detected'").fetchone()[0]
+        assert flagged == 0, "complete units are not an assignment signature"
+        st.close()
+
+
+def test_partial_close_is_adopted_not_booked_as_complete():
+    """REGRESSION found from LIVE data (2026-08-18): reconcile logged the QQQ
+    position as broker_qty 3 vs expected 5 — a partly-filled close. The
+    classifier only asked 'is the FULL quantity present per leg', so 3-of-5
+    scored zero on both legs and returned 'none_held', which books a COMPLETE
+    close and orphans three real contracts at the broker. It filled the rest
+    before the vulnerable path ran, so the orphan never happened.
+
+    A partly-filled close must resize to the units still held and keep managing
+    them (the entry side already adopts partial fills this way); only LOPSIDED
+    legs are the assignment signature that needs a human."""
+    import json as _json
+    import tempfile
+    from pathlib import Path
+    from core.brokers.base import Position
+    from core.manage import _close_leg_state, _finalize_pending_closes
+    from core.reconcile import _leg_key
+    from core.store import Store
+
+    def _seed(store):
+        pid = store.open_position({
+            "client_order_id": "AIS-q", "strategy": "premium_harvest",
+            "structure": "put_credit_spread", "family": "put", "is_credit": 1,
+            "underlying": "QQQ", "status": "open", "opened_asof": "2026-08-05",
+            "opened_ts": "t", "expiration": "2026-09-04", "contracts": 5,
+            "short_strike": 695.0, "long_strike": 694.0, "width": 1.0,
+            "legs_json": "[]", "entry_credit_ps": 0.21, "max_loss": 395.0})
+        store.set_kv("pending_closes", _json.dumps({str(pid): {
+            "coid": "CLOSE-AIS-q", "reason": "dte_manage",
+            "exit_value_ps": 0.155, "realized_pnl": 27.5}}))
+        return pid
+
+    def _leg(strike, qty):
+        return Position(symbol="QQQ", qty=qty, avg_price=100.0, market_value=0.0,
+                        asset_class="option", underlying="QQQ",
+                        option_expiration="2026-09-04", option_strike=strike,
+                        option_right="P")
+
+    class _A:
+        name = "ibkr_paper"
+        def __init__(self, held): self._held = held
+        def list_orders(self): return []          # the close vanished from the feed
+        def get_positions(self): return self._held
+
+    S = _leg_key("QQQ", "2026-09-04", 695.0, "P")
+    L = _leg_key("QQQ", "2026-09-04", 694.0, "P")
+
+    # The classifier must now separate the three cases.
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        pid = _seed(st)
+        assert _close_leg_state(st, pid, {S: -5.0, L: 5.0}) == "all_held"
+        assert _close_leg_state(st, pid, {S: -3.0, L: 3.0}) == "partial_units"
+        assert _close_leg_state(st, pid, {("SPY", "2026-09-18", 600.0, "P"): -1.0}) == "none_held"
+        assert _close_leg_state(st, pid, {L: 5.0}) == "partial"      # lopsided: assignment
+        st.close()
+
+    # THE LIVE CASE: 3 of 5 still held -> resize and keep managing, never book
+    # a full close.
+    with tempfile.TemporaryDirectory() as td:
+        st = Store(Path(td) / "p.db")
+        pid = _seed(st)
+        pend = _finalize_pending_closes(_A([_leg(695.0, -3.0), _leg(694.0, 3.0)]),
+                                        st, "2026-08-19")
+        assert st.get_closed_positions() == [], "must NOT book a complete close"
+        openp = st.get_open_positions()
+        assert len(openp) == 1 and openp[0]["contracts"] == 3, "resize to what is held"
+        assert openp[0]["max_loss"] == 237.0                      # 395 * 3/5
+        assert str(pid) not in pend, "released so the remainder is re-priced"
+        assert st.conn.execute("SELECT COUNT(*) FROM journal "
+                               "WHERE kind='partial_close_adopted'").fetchone()[0] == 1
+        st.close()
