@@ -189,10 +189,14 @@ def cmd_reconcile(args):
     from datetime import datetime, timezone
     from core.reconcile import reconcile
     config = load_config()
-    build_res = build_execution_adapter(config, asof=args.asof)
-    adapter = build_res.adapter
+    if getattr(args, "broker", None) == "snaptrade":
+        adapter = _snaptrade_adapter(config)
+        print("Reconcile vs SnapTrade (READ-ONLY, real account)")
+    else:
+        build_res = build_execution_adapter(config, asof=args.asof)
+        adapter = build_res.adapter
+        print(_banner(adapter))
     store = Store()
-    print(_banner(adapter))
 
     report = reconcile(adapter, store)
     print(f"  Tracked open legs source : {report['tracked_open']} position(s)")
@@ -279,6 +283,47 @@ def cmd_export_trades(args):
     print("question for a tax professional — this export is records, not advice.")
 
 
+def _snaptrade_adapter(config):
+    from core.brokers.snaptrade import SnapTradeAdapter
+    st = (config.raw.get("snaptrade", {}) or {})
+    return SnapTradeAdapter(
+        account_id=st.get("account_id") or None,
+        max_staleness_min=float(st.get("max_staleness_minutes", 30)))
+
+
+def cmd_snaptrade_status(args):
+    """READ-ONLY snapshot of the real WeBull CA account via SnapTrade."""
+    from core.brokers.snaptrade import SnapTradeError
+    config = load_config()
+    a = _snaptrade_adapter(config)
+    print("SnapTrade (READ-ONLY) — real account; no orders can be placed here.")
+    missing = a.missing_credentials()
+    if missing:
+        print("  Not configured. Add to .env: " + ", ".join(missing))
+        print("  See docs/15-webull-integration.md (SnapTrade setup).")
+        sys.exit(2)
+    try:
+        acct = a.get_account()
+        positions = a.get_positions()
+    except SnapTradeError as e:
+        print(f"  ✗ {e}")
+        print("  Fail-closed: the bot will not trade on stale/unreachable data.")
+        sys.exit(1)
+    cur = a.currency or "?"
+    print(f"  Data synced : {a.last_sync.isoformat() if a.last_sync else '?'}")
+    print(f"  Equity      : {acct.equity:,.2f} {cur}")
+    print(f"  Cash        : {acct.cash:,.2f} {cur}")
+    print(f"  Buying power: {acct.buying_power:,.2f} {cur}   ({acct.account_type})")
+    if not positions:
+        print("  Positions   : none")
+    for p in positions:
+        if p.asset_class == "option":
+            print(f"  {p.underlying} {p.option_expiration} {p.option_strike:g}{p.option_right}"
+                  f"  qty {p.qty:+g}")
+        else:
+            print(f"  {p.symbol}  qty {p.qty:+g}  avg {p.avg_price:,.2f}")
+
+
 def cmd_go_live(args):
     print("go-live is DISABLED in Phase 0. This system is paper-only.")
     print("See docs/05-risk-and-safety.md (§1) and docs/07-roadmap.md for the")
@@ -298,7 +343,11 @@ def main():
     sub.add_parser("dry-run", help="Run a cycle without placing orders").set_defaults(
         func=lambda a: cmd_run_cycle(a, dry_run=True))
     sub.add_parser("dashboard", help="Rebuild the HTML dashboard").set_defaults(func=cmd_dashboard)
-    sub.add_parser("reconcile", help="Diff broker vs local journal").set_defaults(func=cmd_reconcile)
+    rp = sub.add_parser("reconcile", help="Diff broker vs local journal")
+    rp.add_argument("--broker", choices=["execution", "snaptrade"], default="execution",
+                    help="compare against the execution broker (default) or SnapTrade")
+    rp.set_defaults(func=cmd_reconcile)
+    sub.add_parser("snaptrade-status", help="READ-ONLY real-account snapshot via SnapTrade").set_defaults(func=cmd_snaptrade_status)
     sub.add_parser("performance", help="Net-of-cost paper performance + graduation status").set_defaults(func=cmd_performance)
     sub.add_parser("export-trades", help="Export closed trades to a CSV (tax/records)").set_defaults(func=cmd_export_trades)
     sub.add_parser("kill", help="Engage the kill switch").set_defaults(func=cmd_kill)
