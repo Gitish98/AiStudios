@@ -1,6 +1,7 @@
 # AiStudios
 
-> **Note:** Active development lives on the [`aistudios/phase4-ibkr-live`](https://github.com/Gitish98/AiStudios/tree/aistudios/phase4-ibkr-live) branch; `main` carries this README until the next milestone merge. Links below point into that branch.
+![License: MIT](https://img.shields.io/badge/license-MIT-blue) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue) ![Mode: paper-first](https://img.shields.io/badge/mode-paper--first-green) ![Tests: 434 passing](https://img.shields.io/badge/tests-434%20passing-brightgreen)
+
 
 **An agentic, paper-first options trading research platform for US equities and ETFs.**
 Deterministic Python owns the math, the risk checks, and the execution; the LLM is a
@@ -17,8 +18,28 @@ every position is defined-risk, and the default — and so far only exercised �
 > Nothing in this repo is financial, legal, or tax advice. If you are not prepared to lose the
 > capital you allocate, do not go live.
 >
-> **New here? Start with [`docs/00-START-HERE.md`](https://github.com/Gitish98/AiStudios/blob/aistudios/phase4-ibkr-live/docs/00-START-HERE.md)**, then
-> [`docs/01-overview.md`](https://github.com/Gitish98/AiStudios/blob/aistudios/phase4-ibkr-live/docs/01-overview.md).
+> **New here? Start with [`docs/00-START-HERE.md`](docs/00-START-HERE.md)**, then
+> [`docs/01-overview.md`](docs/01-overview.md).
+
+---
+
+## Why this exists
+
+Most open-source trading bots optimize for returns and treat risk as an afterthought. AiStudios
+inverts that. It is a **reference design for putting an LLM inside a financial system without
+giving it control of money**:
+
+- **One path to an order.** A deterministic, fail-closed risk gate (`core/risk.py`) sits between
+  every signal and every order. No module, flag, or prompt can route around it.
+- **Defined risk only.** Spreads and iron condors; naked positions are an un-overridable reject.
+- **The LLM has no hands.** The advisor can *veto or shrink* a gate-approved trade. It can never
+  add a trade, raise size, place an order, or touch the kill switch — enforced in code, not prompts.
+- **Honest evaluation.** Cost-aware backtests replay the real decision cycle; a paper→live
+  graduation gate requires positive after-cost expectancy, not a pretty equity curve.
+- **Adversarially reviewed.** Every risk-bearing change goes build → red-team review → fix →
+  regression test. That process has caught 40+ real bugs so far.
+
+The pattern — *deterministic core, veto-only AI, fail-closed gate* — applies well beyond trading.
 
 ---
 
@@ -54,16 +75,16 @@ deterministic **sim** broker, so the whole loop runs out of the box.
 ```bash
 git clone https://github.com/Gitish98/AiStudios.git && cd AiStudios
 python bootstrap.py            # one-time: config from templates, deps, tests, status
-python -m tests.run            # the suite — 220 tests, expect all pass (pytest-compatible)
+python -m tests.run            # the suite — 434 tests, expect all pass (pytest-compatible)
 python cli.py run-cycle        # one paper cycle (sim until an IBKR Gateway is connected)
 python cli.py performance      # net-of-cost stats + the paper→live graduation status
 ```
 
 To trade against a real **IBKR paper** account, run IB Gateway and follow
-[`docs/09-home-setup.md`](https://github.com/Gitish98/AiStudios/blob/aistudios/phase4-ibkr-live/docs/09-home-setup.md) (home machine) or
-[`docs/10-cloud-vm-setup.md`](https://github.com/Gitish98/AiStudios/blob/aistudios/phase4-ibkr-live/docs/10-cloud-vm-setup.md) (always-on headless VM — the
+[`docs/09-home-setup.md`](docs/09-home-setup.md) (home machine) or
+[`docs/10-cloud-vm-setup.md`](docs/10-cloud-vm-setup.md) (always-on headless VM — the
 deployed setup). **Never commit secrets**: `.env`, `config/config.yaml`, `data/`, and
-`exports/` are gitignored; [`.env.example`](https://github.com/Gitish98/AiStudios/blob/aistudios/phase4-ibkr-live/.env.example) documents the key names.
+`exports/` are gitignored; [`.env.example`](.env.example) documents the key names.
 
 > **IBKR gotcha:** IBKR serves market data to only **one** login at a time. A phone app or a
 > second Gateway session causes `Error 10197` and a login tug-of-war. Keep exactly one session.
@@ -90,8 +111,8 @@ deployed setup). **Never commit secrets**: `.env`, `config/config.yaml`, `data/`
 a genuinely live Gateway port, an out-of-band `LIVE_ENABLED` file, a date-bound confirmation
 **typed at the terminal** (an LLM cannot satisfy it), and a small-size ramp tier that the risk
 gate clamps to even when armed. Miss any gate → you stay paper. Details:
-[`docs/05-risk-and-safety.md`](https://github.com/Gitish98/AiStudios/blob/aistudios/phase4-ibkr-live/docs/05-risk-and-safety.md) §1.4 and
-[`docs/14-next-go-live-ramp.md`](https://github.com/Gitish98/AiStudios/blob/aistudios/phase4-ibkr-live/docs/14-next-go-live-ramp.md).
+[`docs/05-risk-and-safety.md`](docs/05-risk-and-safety.md) §1.4 and
+[`docs/14-next-go-live-ramp.md`](docs/14-next-go-live-ramp.md).
 
 ---
 
@@ -105,7 +126,7 @@ gate clamps to even when armed. Miss any gate → you stay paper. Details:
    implied vs. historical realized move. Stands aside loudly without an earnings data key.
 
 Naked/undefined-risk positions are a hard reject in the gate — there is no flag to allow them.
-Formulas and management rules: [`docs/04-strategies.md`](https://github.com/Gitish98/AiStudios/blob/aistudios/phase4-ibkr-live/docs/04-strategies.md).
+Formulas and management rules: [`docs/04-strategies.md`](docs/04-strategies.md).
 
 ---
 
@@ -131,7 +152,7 @@ AiStudios/
 │   └── data/               ← DataProvider interface + Finnhub/Tiingo/FMP/AlphaVantage + research brief
 ├── strategies/             ← the three engines behind one interface
 ├── agent/advisor.py        ← the veto-only reasoning layer (off by default)
-├── tests/                  ← 220 tests — everything that touches money/risk is tested
+├── tests/                  ← 434 tests — everything that touches money/risk is tested
 └── docs/00–14              ← full documentation (start at 00)
 ```
 
@@ -143,7 +164,7 @@ AiStudios/
 lifecycle; management/exits; broker reconcile; kill switch; IV-rank bootstrap; the data-provider
 layer; cost-aware backtest; sizing; the veto-only advisor; performance tracking + tax export;
 dashboard; the guarded five-gate go-live ramp; a validated **IBKR paper** connection deployed on
-an always-on cloud VM running one cycle each weekday. 220 tests pass. 40+ bugs killed across
+an always-on cloud VM running one cycle each weekday. 434 tests pass. 40+ bugs killed across
 ~10 adversarial review rounds.
 
 **Honest gaps, in the open:**
@@ -155,6 +176,9 @@ an always-on cloud VM running one cycle each weekday. 220 tests pass. 40+ bugs k
   only after that.
 - **Backtest option prices are modeled (Black-Scholes), not real fills** — necessary evidence,
   never sufficient.
+- **Broker coverage:** IBKR (paper, validated) and Alpaca. A **read-only** SnapTrade adapter
+  (account truth for brokers without an API, e.g. WeBull Canada; cannot place orders, fails
+  closed on stale data) lives in `core/brokers/snaptrade.py`.
 - Earnings/news engines need a provider key, else they stand aside (loudly). Sector/correlation
   caps are deferred.
 
@@ -163,6 +187,25 @@ never reach live — that is the system working.
 
 ---
 
-*Last reviewed: 2026-07-07. Research/operations tool, not financial advice. Verify current
+
+## Contributing
+
+Issues and PRs are welcome — especially red-team findings against the risk gate, order
+lifecycle, or advisor boundary. House rules:
+
+1. **Anything that touches money or risk ships with a regression test.** `python -m tests.run` must pass.
+2. **Never weaken an invariant** (single gate, defined-risk only, veto-only advisor, paper default).
+   Proposals that do will be declined, however clever.
+3. **Never commit secrets.** Keys live in `.env` (gitignored); see `.env.example`.
+4. Branch naming: `aistudios/<area>-<short-desc>`.
+
+## License
+
+[MIT](LICENSE). Use at your own risk; this software comes with no warranty and is not
+financial advice.
+
+---
+
+*Last reviewed: 2026-12-08. Research/operations tool, not financial advice. Verify current
 broker, options-approval, and tax rules before risking real capital. The default is paper —
 keep it that way until an edge is proven net of costs.*
