@@ -329,6 +329,19 @@ in RiskContext); (6) tighten the VM API bind to localhost, passphrase the SSH ke
 before live. NOTE: cycles now take ~6 min (was ~90s) because chains stream with a
 settle delay — well inside the 900s timeout, so no tuning needed yet.
 
+> **PAUSED 2026-12-19 (operator decision: cost vs. value at tier-1 size).** The VM is
+> DESTROYED. A DigitalOcean snapshot `aistudios-paused-2026-12-19` (TOR1, ~$0.32/mo)
+> holds everything, including the IBC config. The books were pulled to the operator's laptop
+> under `data/vm-backup-20261219/` (gitignored; `portfolio-LATEST.db` integrity ok,
+> 17 positions, 1,974 journal rows). The healthchecks.io check is paused. At pause:
+> paper record 11 closed trades, net +$376 (needs 40 to graduate); ramp tier 0, live never
+> armed; 4 PAPER positions left at IBKR (2 open, 2 pending). **To resume:** create a
+> droplet from the snapshot (new IP, so update docs/memory), FIRST fix the IB Gateway login
+> that had hung since 2026-12-17 23:45 ET (a dialog with no title after Authenticating,
+> likely an IBKR prompt that needs a person, so have the operator check the IBKR web portal
+> and then log out), then unpause the check, run `ais audit`, and reconcile. Expect about
+> 60 sessions before IV rank trusts itself again after the gap.
+
 > **NEXT SESSION START HERE:** branch **`aistudios/phase4-ibkr-live`**. Three things
 > are DONE this phase: the five-gate go-live ramp (`core/golive.py`, factory unlock,
 > risk ramp cap, `cli.py go-live`/`go-paper`, docs/05 §1.4); the data-validated IBKR
